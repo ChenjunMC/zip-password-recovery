@@ -1,6 +1,6 @@
 # 压缩包密码恢复工具
 
-by ChenjunMC
+by ChenjunMC and workbuddy
 
 一个带图形界面的 ZIP 密码恢复工具，支持字典攻击与多线程暴力破解。
 
