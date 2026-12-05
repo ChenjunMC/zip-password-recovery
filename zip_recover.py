@@ -1,0 +1,697 @@
+# -*- coding: utf-8 -*-
+"""
+压缩包密码恢复工具 v1.0
+支持 ZIP (ZipCrypto / AES) 的字典攻击与多线程暴力破解。
+
+重要：本工具仅用于恢复您本人拥有、或已获得明确合法授权的压缩包密码。
+未经授权破解他人文件可能违反法律，使用者需自行承担全部责任。
+"""
+
+import os
+import sys
+import time
+import threading
+import itertools
+import zipfile
+import webbrowser
+import urllib.request
+import urllib.error
+import gzip
+import shutil
+import ctypes
+
+try:
+    import pyzipper
+except ImportError:
+    pyzipper = None
+
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+
+APP_TITLE = "压缩包密码恢复工具 v1.0"
+AUTHOR = "by ChenjunMC"
+ENCRYPT_AES = "AES"
+ENCRYPT_ZIPCRYPTO = "ZipCrypto"
+
+
+def enable_dpi_awareness():
+    """声明 DPI 感知，避免高分屏上界面被系统位图拉伸而模糊。"""
+    if sys.platform != "win32":
+        return
+    try:
+        # Win10 1607+ : Per-Monitor v2
+        ctypes.windll.shcore.SetProcessDpiAwarenessContext(-4)
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PER_MONITOR_AWARE
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()  # Win7/Vista 兜底
+    except Exception:
+        pass
+
+# 公开密码字典源（安全行业通用资源，如 SecLists / OWASP 项目）
+# 每项: (显示名, url, 编码提示, 说明)
+ONLINE_DICTS = [
+    ("常见密码 Top 1000",
+     "https://raw.githubusercontent.com/danielmiessler/SecLists/master/"
+     "Passwords/Common-Credentials/10-million-password-list-top-1000.txt",
+     "utf-8", "1000 个最常见密码，体积小巧，首选"),
+    ("常见密码 Top 10000",
+     "https://raw.githubusercontent.com/danielmiessler/SecLists/master/"
+     "Passwords/Common-Credentials/10-million-password-list-top-10000.txt",
+     "utf-8", "1 万条常见密码，覆盖更广"),
+    ("常见密码 Top 100000",
+     "https://raw.githubusercontent.com/danielmiessler/SecLists/master/"
+     "Passwords/Common-Credentials/10-million-password-list-top-100000.txt",
+     "utf-8", "10 万条常见密码，耗时更长（约数 MB）"),
+    ("darkc0de 字典",
+     "https://raw.githubusercontent.com/danielmiessler/SecLists/master/Passwords/darkc0de.txt",
+     "latin-1", "经典黑客字典，约 150 万条"),
+    ("John the Ripper 默认字典",
+     "https://raw.githubusercontent.com/danielmiessler/SecLists/master/"
+     "Passwords/Software/john-the-ripper.txt",
+     "latin-1", "JtR 内置密码列表"),
+]
+
+# 内置离线兜底字典（网络不可用时仍可用）
+BUILTIN_COMMON = """123456
+password
+abc
+12345678
+123456789
+12345
+qwerty
+1234567
+111111
+123123
+abc123
+000000
+iloveyou
+admin
+666666
+1234567890
+letmein
+password1
+admin123
+root
+toor
+welcome
+monkey
+dragon
+sunshine
+princess
+football
+baseball
+trustno1
+master
+hello
+freedom
+whatever
+zaq12wsx
+1q2w3e4r
+qwerty123
+654321
+secret
+"""
+
+# ---------------------------------------------------------------- 核心逻辑
+
+def inspect_archive(path):
+    """检查压缩包，返回 (加密文件数, 加密类型, 用于校验的成员名)。"""
+    with zipfile.ZipFile(path) as zf:
+        infos = zf.infolist()
+    encrypted = [i for i in infos if i.flag_bits & 0x1]
+    if not encrypted:
+        return 0, None, None
+    is_aes = any(i.compress_type == 99 for i in encrypted)
+    # 选一个解压后体积最小且非空的成员，加快校验速度
+    cands = [i for i in encrypted if i.file_size > 0] or encrypted
+    test_member = min(cands, key=lambda i: i.file_size).filename
+    return len(encrypted), (ENCRYPT_AES if is_aes else ENCRYPT_ZIPCRYPTO), test_member
+
+
+class PasswordChecker:
+    """每个工作线程独占一个 ZipFile 句柄，反复尝试密码。"""
+
+    def __init__(self, path, member, etype):
+        self.path, self.member = path, member
+        if etype == ENCRYPT_AES:
+            if pyzipper is None:
+                raise RuntimeError("缺少 pyzipper 库，无法处理 AES 加密包")
+            self.zf = pyzipper.AESZipFile(path, "r")
+        else:
+            self.zf = zipfile.ZipFile(path, "r")
+
+    def check(self, pwd):
+        try:
+            self.zf.read(self.member, pwd=pwd.encode("utf-8"))
+            return True
+        except Exception:
+            return False
+
+    def close(self):
+        try:
+            self.zf.close()
+        except Exception:
+            pass
+
+
+class PasswordSource:
+    """线程安全的密码候选源，惰性生成，避免占用大量内存。"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._it = None
+        self._done = False
+
+    def set(self, iterator):
+        with self._lock:
+            self._it = iterator
+            self._done = False
+
+    def next(self):
+        with self._lock:
+            if self._done or self._it is None:
+                return None
+            try:
+                return next(self._it)
+            except StopIteration:
+                self._done = True
+                return None
+
+    def finish(self):
+        with self._lock:
+            self._done = True
+
+
+def dict_iterator(path, encoding):
+    with open(path, "r", encoding=encoding, errors="ignore") as f:
+        for line in f:
+            yield line.rstrip("\r\n")
+
+
+def brute_iterator(chars, min_len, max_len):
+    chars = "".join(dict.fromkeys(chars))  # 去重保序
+    for length in range(min_len, max_len + 1):
+        for combo in itertools.product(chars, repeat=length):
+            yield "".join(combo)
+
+
+def download_dict(url, dest_path, progress_cb=None, timeout=25, retries=3):
+    """从公开 URL 下载字典到 dest_path，带超时与重试。返回保存的文件路径。"""
+    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    last_err = None
+    for attempt in range(1, retries + 1):
+        try:
+            if progress_cb:
+                progress_cb("第 %d/%d 次尝试连接…" % (attempt, retries))
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                total = int(resp.headers.get("Content-Length") or 0)
+                data = bytearray()
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                    if progress_cb and total:
+                        progress_cb("下载中 %d%%（%d/%d 字节）"
+                                    % (min(100, len(data) * 100 // total), len(data), total))
+            # 部分源是 .gz 压缩
+            if url.endswith(".gz"):
+                import io
+                data = bytearray(gzip.decompress(bytes(data)))
+            with open(dest_path, "wb") as f:
+                f.write(data)
+            if progress_cb:
+                progress_cb("下载完成")
+            return dest_path
+        except Exception as e:
+            last_err = e
+            if progress_cb:
+                progress_cb("失败：%s" % str(e)[:60])
+            time.sleep(0.6)
+    raise RuntimeError("下载失败（已重试 %d 次）：%s" % (retries, last_err))
+
+
+def ensure_builtin_dict():
+    """确保内置离线字典存在，返回其路径。"""
+    from pathlib import Path
+    folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wordlists")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, "builtin_common.txt")
+    # 内容变化时自动刷新（便于程序升级字典后更新缓存）
+    if not os.path.exists(path):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(BUILTIN_COMMON)
+    else:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                if f.read() != BUILTIN_COMMON:
+                    with open(path, "w", encoding="utf-8") as f2:
+                        f2.write(BUILTIN_COMMON)
+        except Exception:
+            pass
+    return path
+
+
+class CrackEngine:
+    def __init__(self, path, member, etype, source, num_threads):
+        self.path, self.member, self.etype = path, member, etype
+        self.source = source
+        self.num_threads = max(1, min(32, num_threads))
+        self.stop_event = threading.Event()
+        self.found_event = threading.Event()
+        self.found_pwd = None
+        self._tried = 0
+        self._lock = threading.Lock()
+        self._threads = []
+        self._start_time = None
+
+    def start(self):
+        self._start_time = time.time()
+        for _ in range(self.num_threads):
+            t = threading.Thread(target=self._worker, daemon=True)
+            t.start()
+            self._threads.append(t)
+
+    def _worker(self):
+        checker = None
+        try:
+            checker = PasswordChecker(self.path, self.member, self.etype)
+            while not self.stop_event.is_set() and not self.found_event.is_set():
+                pwd = self.source.next()
+                if pwd is None:
+                    break
+                with self._lock:
+                    self._tried += 1
+                if checker.check(pwd):
+                    self.found_pwd = pwd
+                    self.found_event.set()
+                    self.stop_event.set()
+                    break
+        finally:
+            if checker:
+                checker.close()
+
+    def stop(self):
+        self.stop_event.set()
+        self.source.finish()
+
+    def stats(self):
+        elapsed = time.time() - self._start_time if self._start_time else 0.0
+        with self._lock:
+            tried = self._tried
+        speed = tried / elapsed if elapsed > 0 else 0.0
+        alive = any(t.is_alive() for t in self._threads) if self._threads else False
+        done = self.found_event.is_set() or (bool(self._threads) and not alive)
+        return {"tried": tried, "elapsed": elapsed, "speed": speed,
+                "done": done, "found": self.found_event.is_set(),
+                "pwd": self.found_pwd}
+
+
+# ---------------------------------------------------------------- GUI
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.root.title(APP_TITLE)
+        self.root.geometry("760x700")
+        self.root.minsize(700, 640)
+        self.engine = None
+        self.total = 0
+        self.zip_path = ""
+
+        style = ttk.Style()
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure("TFrame", background="#f4f6fa")
+        style.configure("Card.TLabelframe", background="#ffffff")
+        style.configure("Card.TLabelframe.Label", background="#ffffff",
+                        foreground="#1e293b", font=("Microsoft YaHei UI", 10, "bold"))
+        style.configure("TLabel", background="#f4f6fa", foreground="#1e293b",
+                        font=("Microsoft YaHei UI", 10))
+        style.configure("Title.TLabel", background="#f4f6fa", foreground="#1d4ed8",
+                        font=("Microsoft YaHei UI", 17, "bold"))
+        style.configure("Watermark.TLabel", background="#f4f6fa", foreground="#94a3b8",
+                        font=("Microsoft YaHei UI", 10, "italic"))
+        style.configure("Hint.TLabel", background="#f4f6fa", foreground="#64748b",
+                        font=("Microsoft YaHei UI", 9))
+        style.configure("Warn.TLabel", background="#fef2f2", foreground="#b91c1c",
+                        font=("Microsoft YaHei UI", 9))
+        style.configure("Result.TLabel", background="#f0fdf4", foreground="#15803d",
+                        font=("Consolas", 15, "bold"))
+        style.configure("Start.TButton", font=("Microsoft YaHei UI", 11, "bold"),
+                        foreground="#ffffff", background="#2563eb", padding=8)
+        style.map("Start.TButton", background=[("active", "#1d4ed8"), ("disabled", "#93c5fd")])
+        style.configure("Stop.TButton", font=("Microsoft YaHei UI", 11), padding=8)
+
+        self._build_ui()
+        self.root.after(120, self._refresh)
+
+    def _build_ui(self):
+        root = self.root
+        main = ttk.Frame(root, padding=14)
+        main.pack(fill="both", expand=True)
+
+        # 标题行（左：标题  右：作者水印）
+        title_row = ttk.Frame(main, style="TFrame")
+        title_row.pack(fill="x")
+        ttk.Label(title_row, text="🔐 " + APP_TITLE, style="Title.TLabel").pack(side="left")
+        ttk.Label(title_row, text=AUTHOR, style="Watermark.TLabel").pack(side="right")
+
+        # 合法声明
+        ttk.Label(main,
+                  text="⚠ 合法使用声明：本工具仅用于恢复您本人拥有、或已获明确合法授权的压缩包密码。",
+                  style="Warn.TLabel").pack(fill="x", pady=(6, 2), ipady=4, ipadx=6)
+        ttk.Label(main,
+                  text="     未经授权破解他人文件可能违法，使用者需自行承担全部责任。",
+                  style="Hint.TLabel").pack(anchor="w")
+
+        # --- 目标文件 ---
+        f1 = ttk.LabelFrame(main, text=" ① 目标压缩包 ", style="Card.TLabelframe", padding=10)
+        f1.pack(fill="x", pady=(12, 0))
+        self.var_path = tk.StringVar()
+        ttk.Entry(f1, textvariable=self.var_path, font=("Microsoft YaHei UI", 10)).pack(
+            side="left", fill="x", expand=True, ipady=4)
+        ttk.Button(f1, text="浏览...", command=self._choose_file).pack(side="left", padx=(8, 0))
+        self.var_info = tk.StringVar(value="尚未选择文件（支持 .zip，含 AES / ZipCrypto 加密）")
+        ttk.Label(f1, textvariable=self.var_info, style="Hint.TLabel").pack(
+            fill="x", pady=(6, 0))
+
+        # --- 破解方式 ---
+        f2 = ttk.LabelFrame(main, text=" ② 破解方式 ", style="Card.TLabelframe", padding=10)
+        f2.pack(fill="x", pady=(10, 0))
+        nb = ttk.Notebook(f2)
+        nb.pack(fill="both", expand=True)
+
+        # 字典攻击页
+        p_dict = ttk.Frame(nb, padding=10, style="TFrame")
+        nb.add(p_dict, text="  字典攻击  ")
+        self.var_dict = tk.StringVar()
+        row = ttk.Frame(p_dict, style="TFrame")
+        row.pack(fill="x")
+        ttk.Entry(row, textvariable=self.var_dict, font=("Microsoft YaHei UI", 10)).pack(
+            side="left", fill="x", expand=True, ipady=3)
+        ttk.Button(row, text="选择字典", command=self._choose_dict).pack(side="left", padx=(8, 0))
+        row2 = ttk.Frame(p_dict, style="TFrame")
+        row2.pack(fill="x", pady=(8, 0))
+        ttk.Label(row2, text="字典编码：").pack(side="left")
+        self.var_enc = ttk.Combobox(row2, values=["utf-8", "gbk", "latin-1", "utf-16"],
+                                    state="readonly", width=12)
+        self.var_enc.set("utf-8")
+        self.var_enc.pack(side="left")
+        ttk.Label(row2, text="  （逐行读取密码，适合已知习惯/泄露字典）",
+                  style="Hint.TLabel").pack(side="left")
+
+        # 在线公开字典库
+        online = ttk.LabelFrame(p_dict, text=" 在线公开字典库 ", padding=8)
+        online.pack(fill="x", pady=(10, 0))
+        row_on = ttk.Frame(online, style="TFrame")
+        row_on.pack(fill="x")
+        ttk.Label(row_on, text="选择字典：").pack(side="left")
+        self.var_online = ttk.Combobox(
+            row_on,
+            values=[d[0] for d in ONLINE_DICTS] + ["内置常用密码（离线）"],
+            state="readonly", width=24)
+        self.var_online.current(len(ONLINE_DICTS))  # 默认选中内置离线
+        self.var_online.pack(side="left")
+        ttk.Button(row_on, text="⬇ 下载并加载", command=self._download_dict).pack(side="left", padx=(8, 0))
+        self.var_online_hint = tk.StringVar(value="提示：在线字典来自公开的 SecLists 项目，需联网；内置字典无需联网")
+        ttk.Label(online, textvariable=self.var_online_hint,
+                  style="Hint.TLabel", wraplength=660, justify="left").pack(
+            fill="x", pady=(6, 0))
+
+        # 暴力破解页
+        p_brute = ttk.Frame(nb, padding=10, style="TFrame")
+        nb.add(p_brute, text="  暴力破解  ")
+        ttk.Label(p_brute, text="字符集：").pack(anchor="w")
+        cs = ttk.Frame(p_brute, style="TFrame")
+        cs.pack(fill="x", pady=(4, 0))
+        self.v_digit = tk.BooleanVar(value=True)
+        self.v_lower = tk.BooleanVar(value=True)
+        self.v_upper = tk.BooleanVar(value=False)
+        self.v_sym = tk.BooleanVar(value=False)
+        for text, var in [("数字 0-9", self.v_digit), ("小写 a-z", self.v_lower),
+                          ("大写 A-Z", self.v_upper), ("符号", self.v_sym)]:
+            ttk.Checkbutton(cs, text=text, variable=var).pack(side="left", padx=(0, 14))
+        row3 = ttk.Frame(p_brute, style="TFrame")
+        row3.pack(fill="x", pady=(8, 0))
+        ttk.Label(row3, text="自定义字符：").pack(side="left")
+        self.var_custom = tk.StringVar()
+        ttk.Entry(row3, textvariable=self.var_custom, width=28).pack(side="left")
+        row4 = ttk.Frame(p_brute, style="TFrame")
+        row4.pack(fill="x", pady=(8, 0))
+        ttk.Label(row4, text="密码长度：从").pack(side="left")
+        self.var_min = ttk.Spinbox(row4, from_=1, to=20, width=4)
+        self.var_min.set("1")
+        self.var_min.pack(side="left", padx=4)
+        ttk.Label(row4, text="到").pack(side="left")
+        self.var_max = ttk.Spinbox(row4, from_=1, to=20, width=4)
+        self.var_max.set("6")
+        self.var_max.pack(side="left", padx=4)
+        ttk.Label(row4, text="位  （长度越大组合数呈指数增长）",
+                  style="Hint.TLabel").pack(side="left")
+        self.var_nb = nb
+        self.page_dict, self.page_brute = p_dict, p_brute
+
+        # --- 控制 ---
+        f3 = ttk.LabelFrame(main, text=" ③ 开始 ", style="Card.TLabelframe", padding=10)
+        f3.pack(fill="x", pady=(10, 0))
+        row5 = ttk.Frame(f3, style="TFrame")
+        row5.pack(fill="x")
+        ttk.Label(row5, text="线程数：").pack(side="left")
+        self.var_threads = ttk.Spinbox(row5, from_=1, to=32, width=5)
+        self.var_threads.set("8")
+        self.var_threads.pack(side="left")
+        ttk.Label(row5, text="  （线程越多越快，占用 CPU 越高）",
+                  style="Hint.TLabel").pack(side="left")
+        self.btn_start = ttk.Button(row5, text="▶ 开始恢复", style="Start.TButton",
+                                    command=self._start)
+        self.btn_start.pack(side="right")
+        self.btn_stop = ttk.Button(row5, text="■ 停止", style="Stop.TButton",
+                                   command=self._stop, state="disabled")
+        self.btn_stop.pack(side="right", padx=(0, 8))
+
+        # --- 进度 ---
+        f4 = ttk.LabelFrame(main, text=" 运行状态 ", style="Card.TLabelframe", padding=10)
+        f4.pack(fill="x", pady=(10, 0))
+        self.var_status = tk.StringVar(value="就绪")
+        ttk.Label(f4, textvariable=self.var_status).pack(anchor="w")
+        self.pb = ttk.Progressbar(f4, mode="determinate", maximum=100)
+        self.pb.pack(fill="x", pady=(8, 4))
+        self.var_stat = tk.StringVar(value="已尝试: 0    速度: 0 次/秒    用时: 00:00:00")
+        ttk.Label(f4, textvariable=self.var_stat, style="Hint.TLabel").pack(anchor="w")
+
+        # --- 结果 ---
+        f5 = ttk.LabelFrame(main, text=" 恢复结果 ", style="Card.TLabelframe", padding=12)
+        f5.pack(fill="x", pady=(10, 0))
+        self.var_result = tk.StringVar(value="（等待破解）")
+        self.lbl_result = ttk.Label(f5, textvariable=self.var_result, style="Result.TLabel")
+        self.lbl_result.pack(side="left", fill="x", expand=True, ipady=6, ipadx=8)
+        self.btn_copy = ttk.Button(f5, text="复制密码", command=self._copy, state="disabled")
+        self.btn_copy.pack(side="left", padx=(8, 0))
+
+    # ------------------------------------------------------------ 事件
+    def _choose_file(self):
+        p = filedialog.askopenfilename(
+            title="选择加密的 ZIP 压缩包",
+            filetypes=[("ZIP 压缩包", "*.zip"), ("所有文件", "*.*")])
+        if not p:
+            return
+        if pyzipper is None:
+            messagebox.showwarning("依赖缺失", "未安装 pyzipper，AES 加密包将无法处理。")
+        try:
+            count, etype, member = inspect_archive(p)
+        except Exception as e:
+            messagebox.showerror("无法读取", "该文件不是有效的 ZIP 压缩包：\n%s" % e)
+            return
+        if count == 0:
+            messagebox.showinfo("未加密", "该压缩包没有密码保护，无需恢复。")
+            return
+        self.zip_path = p
+        self.var_path.set(p)
+        self.var_info.set("加密类型: %s   |   加密文件数: %d   |   校验目标: %s"
+                          % (etype, count, member))
+
+    def _choose_dict(self):
+        p = filedialog.askopenfilename(title="选择密码字典", filetypes=[("文本文件", "*.txt"), ("所有文件", "*.*")])
+        if p:
+            self.var_dict.set(p)
+
+    def _download_dict(self):
+        idx = self.var_online.current()
+        if idx < 0:
+            messagebox.showwarning("提示", "请先选择一个字典源")
+            return
+        folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wordlists")
+        if idx >= len(ONLINE_DICTS):  # 内置离线字典
+            path = ensure_builtin_dict()
+            self.var_dict.set(path)
+            self.var_enc.set("utf-8")
+            self.var_online_hint.set("已加载内置离线字典（%s）" % os.path.basename(path))
+            messagebox.showinfo("完成", "已加载内置常用密码字典（无需联网）")
+            return
+
+        name, url, enc, desc = ONLINE_DICTS[idx]
+        safe = "".join(ch for ch in name if ch.isalnum() or ch in "-_") or "dict"
+        dest = os.path.join(folder, safe + ".txt")
+
+        # 已下载过则直接复用
+        if os.path.exists(dest) and os.path.getsize(dest) > 0:
+            self.var_dict.set(dest)
+            self.var_enc.set(enc)
+            self.var_online_hint.set("已加载本地缓存：%s（如需更新可删除该文件后重试）" % dest)
+            return
+
+        self.btn_start.config(state="disabled")
+        self.var_online_hint.set("正在下载 %s …" % name)
+
+        def work():
+            try:
+                download_dict(url, dest, progress_cb=lambda m: self.root.after(
+                    0, lambda msg=m: self.var_online_hint.set(msg)))
+                self.root.after(0, lambda: self._on_download_done(dest, enc, name))
+            except Exception as e:
+                self.root.after(0, lambda err=e: self._on_download_fail(err))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_download_done(self, dest, enc, name):
+        self.var_dict.set(dest)
+        self.var_enc.set(enc)
+        self.var_online_hint.set("✅ 已下载并加载「%s」：%s" % (name, dest))
+        self.btn_start.config(state="normal")
+        messagebox.showinfo("下载完成", "字典已保存到：\n%s\n\n已自动设为当前字典。" % dest)
+
+    def _on_download_fail(self, err):
+        self.var_online_hint.set("❌ 下载失败：%s" % str(err)[:120])
+        self.btn_start.config(state="normal")
+        messagebox.showerror("下载失败",
+                             "%s\n\n可能原因：网络不通 / 无法访问 GitHub。\n"
+                             "可改用「内置常用密码（离线）」，或手动下载字典后点「选择字典」加载。" % err)
+
+    def _build_source(self):
+        page = self.var_nb.index(self.var_nb.select())
+        if page == 0:  # 字典
+            path = self.var_dict.get().strip()
+            if not path or not os.path.isfile(path):
+                raise ValueError("请先选择一个有效的密码字典文件")
+            enc = self.var_enc.get()
+            try:
+                with open(path, "r", encoding=enc, errors="ignore") as f:
+                    self.total = sum(1 for _ in f)
+            except Exception as e:
+                raise ValueError("无法读取字典：%s" % e)
+            if self.total == 0:
+                raise ValueError("字典文件为空")
+            return dict_iterator(path, enc)
+        else:  # 暴力
+            chars = ""
+            if self.v_digit.get():
+                chars += "0123456789"
+            if self.v_lower.get():
+                chars += "abcdefghijklmnopqrstuvwxyz"
+            if self.v_upper.get():
+                chars += "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            if self.v_sym.get():
+                chars += "!@#$%^&*()-_=+[]{};:'\",.<>/?\\|`~"
+            chars += self.var_custom.get()
+            chars = "".join(dict.fromkeys(chars))
+            if not chars:
+                raise ValueError("请至少选择一种字符集或输入自定义字符")
+            try:
+                lo, hi = int(self.var_min.get()), int(self.var_max.get())
+            except ValueError:
+                raise ValueError("密码长度必须是数字")
+            if not (1 <= lo <= hi <= 20):
+                raise ValueError("密码长度范围需在 1~20 之间，且最小值不大于最大值")
+            self.total = sum(len(chars) ** n for n in range(lo, hi + 1))
+            return brute_iterator(chars, lo, hi)
+
+    def _start(self):
+        if not self.zip_path:
+            messagebox.showwarning("提示", "请先选择目标压缩包")
+            return
+        try:
+            src = self._build_source()
+        except ValueError as e:
+            messagebox.showwarning("参数错误", str(e))
+            return
+        _, etype, member = inspect_archive(self.zip_path)
+        try:
+            threads = int(self.var_threads.get())
+        except ValueError:
+            threads = 8
+        source = PasswordSource()
+        source.set(src)
+        self.engine = CrackEngine(self.zip_path, member, etype, source, threads)
+        try:
+            self.engine.start()
+        except Exception as e:
+            messagebox.showerror("启动失败", str(e))
+            self.engine = None
+            return
+        self.var_status.set("正在恢复密码…")
+        self.var_result.set("（破解中…）")
+        self.btn_copy.config(state="disabled")
+        self.btn_start.config(state="disabled")
+        self.btn_stop.config(state="normal")
+
+    def _stop(self):
+        if self.engine:
+            self.engine.stop()
+            self.var_status.set("已手动停止")
+
+    def _copy(self):
+        pwd = self.engine.found_pwd if self.engine else None
+        if pwd:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(pwd)
+            self.var_status.set("密码已复制到剪贴板")
+
+    def _refresh(self):
+        if self.engine:
+            s = self.engine.stats()
+            tried = s["tried"]
+            self.var_stat.set("已尝试: %s    速度: %s 次/秒    用时: %s"
+                              % (f"{tried:,}", f"{s['speed']:,.0f}",
+                                 self._fmt_time(s["elapsed"])))
+            if self.total:
+                pct = min(100.0, tried / self.total * 100)
+                self.pb["value"] = pct
+            if s["found"]:
+                self.var_status.set("✅ 密码已找到！")
+                self.var_result.set("密码: " + s["pwd"])
+                self.btn_copy.config(state="normal")
+                self.btn_start.config(state="disabled")
+                self.btn_stop.config(state="disabled")
+            elif s["done"]:
+                if self.var_status.get() != "已手动停止":
+                    self.var_status.set("❌ 未找到匹配密码，可调整字典/字符集后重试")
+                self.btn_start.config(state="normal")
+                self.btn_stop.config(state="disabled")
+        self.root.after(120, self._refresh)
+
+    @staticmethod
+    def _fmt_time(sec):
+        sec = int(sec)
+        return "%02d:%02d:%02d" % (sec // 3600, (sec % 3600) // 60, sec % 60)
+
+
+def main():
+    enable_dpi_awareness()
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
