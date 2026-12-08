@@ -48,7 +48,7 @@ by ChenjunMC and WorkBuddy
 
 不想装 Python 的话，直接到 [Releases](https://github.com/ChenjunMC/zip-password-recovery/releases/latest) 下载 Windows 独立版：
 
-- `zip-password-recovery-v1.3-win64.exe`（约 15 MB，免安装、无需 Python）
+- `zip-password-recovery-v1.3-win64.exe`（约 13.3 MB，免安装、无需 Python）
 
 > 单文件 exe 由 PyInstaller 打包，部分杀毒软件会误报，可添加信任或改用源码运行。
 
