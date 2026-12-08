@@ -26,6 +26,8 @@ by ChenjunMC and WorkBuddy
 - **候选密码按批分发**：锁竞争从「每个密码一次」降到「每批一次」，多线程吞吐明显提升
 - **两段式校验**：先只解密解压 1 字节，错误密码在压缩流处立即失败；通过后再整包校验 CRC/HMAC。旧版每个错误密码都要完整解压整个成员才能发现密码不对，大文件下白白耗时
 - **滑动窗口测速 + 预计剩余时间（ETA）**：进度估算不再被启动初期拖慢
+- **参数记忆**：线程数、字典路径、字符集、长度等自动保存到 `%APPDATA%\ZipRecover\settings.json`
+- **修复**：找回密码后「开始」按钮永久不可用，只能重启程序的问题
 
 实测（2 MB 加密 ZIP + 20 万条字典，8 线程，Linux / Python 3.11）：
 
@@ -33,8 +35,14 @@ by ChenjunMC and WorkBuddy
 |------|------------------|--------------|
 | v1.0 | 3.18 ms（每次完整解压） | 约 8 分钟 |
 | v1.2 | 0.028 ms（解 1 字节即淘汰） | 9.3 秒 |
-- **参数记忆**：线程数、字典路径、字符集、长度等自动保存到 `%APPDATA%\ZipRecover\settings.json`
-- **修复**：找回密码后「开始」按钮永久不可用，只能重启程序的问题
+
+## 下载
+
+不想装 Python 的话，直接到 [Releases](https://github.com/ChenjunMC/zip-password-recovery/releases/latest) 下载 Windows 独立版：
+
+- `zip-password-recovery-v1.2-win64.exe`（约 12.6 MB，免安装、无需 Python）
+
+> 单文件 exe 由 PyInstaller 打包，部分杀毒软件会误报，可添加信任或改用源码运行。
 
 ## 运行
 
@@ -101,7 +109,7 @@ pyinstaller --noconfirm --clean zip_recover.spec
 python test_core.py
 ```
 
-覆盖 AES 字典攻击、ZipCrypto 字典攻击、ZipCrypto 暴力破解三条主链路。
+覆盖 6 项用例：AES 字典攻击、ZipCrypto 字典攻击、ZipCrypto 暴力破解、字典未命中收敛、未加密包识别、批量分发完整性。
 
 ## 常见问题
 
