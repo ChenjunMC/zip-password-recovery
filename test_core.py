@@ -10,6 +10,13 @@ import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+# Windows 控制台默认 cp1252，直接输出中文会抛 UnicodeEncodeError，统一改为 UTF-8
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 from zip_recover import (
     inspect_archive, PasswordSource, CrackEngine,
     dict_iterator, brute_iterator, ENCRYPT_AES, ENCRYPT_ZIPCRYPTO,
