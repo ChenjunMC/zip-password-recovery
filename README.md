@@ -142,7 +142,7 @@ pyinstaller --noconfirm --clean zip_recover.spec
 python test_core.py
 ```
 
-覆盖 8 项用例：AES 字典攻击、ZipCrypto 字典攻击、ZipCrypto 暴力破解、字典未命中收敛、未加密包识别、批量分发完整性、拖拽路径解析、命令行参数解析。
+覆盖 10 项用例：AES 字典攻击、ZipCrypto 字典攻击、ZipCrypto 暴力破解、字典未命中收敛、未加密包识别、批量分发完整性、拖拽路径解析、命令行参数解析、慢速路径判定、ZipCrypto 自动单线程。
 
 界面拖拽链路另有冒烟测试（Linux 下用 `xvfb-run -a python tools/gui_smoke.py`，Windows 下直接 `python tools\gui_smoke.py`）：
 

@@ -3,6 +3,7 @@
 
 v1.2 起额外覆盖：批量候选分发、未加密包识别、字典未命中的收敛。
 v1.3 起额外覆盖：拖拽路径解析与命令行参数解析。
+v1.4 起额外覆盖：慢速路径判定与 ZipCrypto 自动单线程。
 """
 import os
 import sys
@@ -19,7 +20,7 @@ if hasattr(sys.stdout, "reconfigure"):
         pass
 
 from zip_recover import (
-    inspect_archive, PasswordSource, CrackEngine,
+    inspect_archive, inspect_detail, PasswordSource, CrackEngine,
     dict_iterator, brute_iterator, ENCRYPT_AES, ENCRYPT_ZIPCRYPTO,
     parse_drop_paths, _initial_target_from_argv,
 )
@@ -141,6 +142,22 @@ ok8 = (_initial_target_from_argv(["--flag", sample_zip]) == sample_zip
        and _initial_target_from_argv([]) is None)
 print("[%s] 命令行参数解析" % ("PASS" if ok8 else "FAIL"))
 results.append(ok8)
+
+# 9. inspect_detail：小文件不应被判为慢速路径，未加密包应返回 0 个加密文件
+d_count, d_type, d_member, d_slow = inspect_detail(os.path.join(BASE, "zipcrypto_abc.zip"))
+p_count, p_type, p_member, p_slow = inspect_detail(plain)
+ok9 = (d_count == 1 and d_type == ENCRYPT_ZIPCRYPTO and d_member and not d_slow
+       and p_count == 0 and p_type is None and not p_slow)
+print("[%s] 慢速路径判定 | 加密包 slow=%s 未加密包 count=%d"
+      % ("PASS" if ok9 else "FAIL", d_slow, p_count))
+results.append(ok9)
+
+# 10. ZipCrypto 引擎在纯 Python 下自动收敛为单线程
+_, et, mb = inspect_archive(os.path.join(BASE, "zipcrypto_abc.zip"))
+eng = CrackEngine(os.path.join(BASE, "zipcrypto_abc.zip"), mb, et, PasswordSource(), 8, 256)
+ok10 = eng.num_threads == 1
+print("[%s] ZipCrypto 自动单线程 | 设置 8 -> 实际 %d" % ("PASS" if ok10 else "FAIL", eng.num_threads))
+results.append(ok10)
 
 print("\n总计: %d/%d 通过" % (sum(results), len(results)))
 sys.exit(0 if all(results) else 1)
