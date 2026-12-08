@@ -1,0 +1,53 @@
+name: Build & Release EXE
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run core tests
+        run: python test_core.py
+
+      - name: Build EXE
+        run: pyinstaller --noconfirm --clean zip_recover.spec
+
+      - name: Rename artifact
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}".TrimStart("v")
+          Copy-Item dist\zip_recover.exe "dist\zip-password-recovery-v$ver-win64.exe"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zip-recover-exe
+          path: dist/zip-password-recovery-v*-win64.exe
+
+      - name: Create Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/zip-password-recovery-v*-win64.exe
+          generate_release_notes: true
+          body_path: RELEASE_NOTES.md

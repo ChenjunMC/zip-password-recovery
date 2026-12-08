@@ -1,8 +1,13 @@
 # -*- coding: utf-8 -*-
-"""验证核心破解引擎：字典攻击 + 暴力破解，覆盖 AES 与 ZipCrypto。"""
+"""验证核心破解引擎：字典攻击 + 暴力破解，覆盖 AES 与 ZipCrypto。
+
+v1.2 起额外覆盖：批量候选分发、未加密包识别、字典未命中的收敛。
+"""
 import os
 import sys
+import time
 import zipfile
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from zip_recover import (
@@ -13,19 +18,18 @@ from zip_recover import (
 BASE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "samples")
 
 
-def run(path, source, threads=4, timeout=30):
+def run(path, source, threads=4, timeout=30, batch=256):
     count, etype, member = inspect_archive(path)
     ps = PasswordSource()
     ps.set(source)
-    engine = CrackEngine(path, member, etype, ps, threads)
+    engine = CrackEngine(path, member, etype, ps, threads, batch)
     engine.start()
-    import time
     end = time.time() + timeout
     while time.time() < end:
         s = engine.stats()
         if s["done"]:
             return s, etype, count
-        time.sleep(0.05)
+        time.sleep(0.02)
     engine.stop()
     return {"found": False, "pwd": None, "timed_out": True}, etype, count
 
@@ -39,14 +43,25 @@ def case(name, path, src, expect):
     return ok
 
 
+def expect_not_found(name, path, src):
+    s, etype, count = run(path, src)
+    ok = (not s.get("found")) and s.get("done")
+    print("[%s] %s | 类型=%s 找到=%s 已收敛=%s"
+          % ("PASS" if ok else "FAIL", name, etype,
+             s.get("found"), s.get("done")))
+    return ok
+
+
 results = []
-# 1. AES + 字典攻击，密码 secret123（字典第4个）
+
+# 1. AES + 字典攻击，密码 secret123（字典第 4 个）
 results.append(case(
     "AES-字典攻击",
     os.path.join(BASE, "aes_secret123.zip"),
     dict_iterator(os.path.join(BASE, "dict.txt"), "utf-8"),
     "secret123",
 ))
+
 # 2. ZipCrypto + 字典攻击，密码 abc（放在字典里）
 with open(os.path.join(BASE, "dict2.txt"), "w", encoding="utf-8") as f:
     f.write("wrong\nnope\nabc\nzzz\n")
@@ -56,13 +71,44 @@ results.append(case(
     dict_iterator(os.path.join(BASE, "dict2.txt"), "utf-8"),
     "abc",
 ))
-# 3. ZipCrypto + 暴力破解，密码 279（纯数字，长度3）
+
+# 3. ZipCrypto + 暴力破解，密码 279（纯数字，长度 3）
 results.append(case(
     "ZipCrypto-暴力破解",
     os.path.join(BASE, "zipcrypto_279.zip"),
     brute_iterator("0123456789", 3, 3),
     "279",
 ))
+
+# 4. 字典未命中：应正常结束且 found=False
+results.append(expect_not_found(
+    "字典未命中",
+    os.path.join(BASE, "aes_secret123.zip"),
+    dict_iterator(os.path.join(BASE, "dict2.txt"), "utf-8"),
+))
+
+# 5. 未加密压缩包：inspect_archive 应返回 0 个加密文件
+plain = os.path.join(BASE, "plain.zip")
+with zipfile.ZipFile(plain, "w") as zf:
+    zf.writestr("a.txt", "no password")
+count, etype, member = inspect_archive(plain)
+ok5 = count == 0 and etype is None
+print("[%s] 未加密包识别 | count=%d type=%s"
+      % ("PASS" if ok5 else "FAIL", count, etype))
+results.append(ok5)
+
+# 6. 批量候选源不丢不重
+ps = PasswordSource()
+ps.set(iter(range(1000)))
+got = []
+while True:
+    chunk = ps.next_batch(64)
+    if not chunk:
+        break
+    got.extend(chunk)
+ok6 = got == list(range(1000))
+print("[%s] 批量分发完整性 | 共 %d 条" % ("PASS" if ok6 else "FAIL", len(got)))
+results.append(ok6)
 
 print("\n总计: %d/%d 通过" % (sum(results), len(results)))
 sys.exit(0 if all(results) else 1)

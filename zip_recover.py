@@ -1,24 +1,33 @@
 # -*- coding: utf-8 -*-
 """
-压缩包密码恢复工具 v1.0
+压缩包密码恢复工具 v1.2
 支持 ZIP (ZipCrypto / AES) 的字典攻击与多线程暴力破解。
+
+v1.2 更新：
+  - 候选密码按批分发，消除逐条加锁的线程争用，多核吞吐显著提升
+  - 两段式校验：先解密 1 字节做头部预筛，通过后再整包校验 CRC/HMAC
+  - 滑动窗口测速 + 预计剩余时间（ETA）
+  - 记住上次使用的参数（线程数、字典、字符集、长度）
+  - 破解完成后可直接重新开始，无需重启程序
+  - 修复：结果出来后「开始」按钮永久置灰的问题
 
 重要：本工具仅用于恢复您本人拥有、或已获得明确合法授权的压缩包密码。
 未经授权破解他人文件可能违反法律，使用者需自行承担全部责任。
 """
 
-import os
-import sys
-import time
-import threading
-import itertools
-import zipfile
-import webbrowser
-import urllib.request
-import urllib.error
-import gzip
-import shutil
 import ctypes
+import gzip
+import itertools
+import json
+import os
+import shutil
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import webbrowser
+import zipfile
 
 try:
     import pyzipper
@@ -28,10 +37,52 @@ except ImportError:
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-APP_TITLE = "压缩包密码恢复工具 v1.0"
+VERSION = "1.2"
+APP_TITLE = "压缩包密码恢复工具 v%s" % VERSION
 AUTHOR = "by ChenjunMC"
+
 ENCRYPT_AES = "AES"
 ENCRYPT_ZIPCRYPTO = "ZipCrypto"
+
+# 每批分发给工作线程的候选密码数量：
+# 批量越大，加锁次数越少，但停止响应与进度精度略降
+DICT_BATCH = 256
+BRUTE_BATCH = 2048
+
+CONFIG_DIR_NAME = "ZipRecover"
+CONFIG_FILE_NAME = "settings.json"
+
+
+def app_dir():
+    """程序所在目录（兼容 PyInstaller 打包后的运行环境）。"""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def config_path():
+    """配置文件放在 %APPDATA%/ZipRecover（非 Windows 回退到用户目录）。"""
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    return os.path.join(base, CONFIG_DIR_NAME, CONFIG_FILE_NAME)
+
+
+def load_settings():
+    try:
+        with open(config_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_settings(data):
+    try:
+        path = config_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
 
 
 def enable_dpi_awareness():
@@ -140,6 +191,7 @@ class PasswordChecker:
 
     def __init__(self, path, member, etype):
         self.path, self.member = path, member
+        self._verify_full = True
         if etype == ENCRYPT_AES:
             if pyzipper is None:
                 raise RuntimeError("缺少 pyzipper 库，无法处理 AES 加密包")
@@ -148,8 +200,24 @@ class PasswordChecker:
             self.zf = zipfile.ZipFile(path, "r")
 
     def check(self, pwd):
+        """两段式校验，兼顾速度与正确性。
+
+        第一段：只解密并解压 1 字节。密码错误时压缩流是乱码，zlib 几乎立即
+                报错；zipfile 的 read() 不做这种启发式短路，会完整解压整个
+                成员后才发现 CRC 不符，这正是 v1.1 之前慢的主因。
+                （AES 由 pyzipper 在 open 阶段校验 2 字节验证码，同样快速失败）
+        第二段：整包解密并校验 CRC（ZipCrypto）或 HMAC（AES），
+                排除第一段「垃圾流恰好能解出 1 字节」的极低概率误判。
+        """
+        pwd_bytes = pwd.encode("utf-8")
         try:
-            self.zf.read(self.member, pwd=pwd.encode("utf-8"))
+            with self.zf.open(self.member, pwd=pwd_bytes) as fp:
+                fp.read(1)
+        except Exception:
+            return False
+        # 走到这里说明头部校验通过，做完整校验确认
+        try:
+            self.zf.read(self.member, pwd=pwd_bytes)
             return True
         except Exception:
             return False
@@ -162,7 +230,11 @@ class PasswordChecker:
 
 
 class PasswordSource:
-    """线程安全的密码候选源，惰性生成，避免占用大量内存。"""
+    """线程安全的密码候选源，惰性生成，按批分发。
+
+    逐条加锁会让几十个线程在 GIL 上互相争抢，成为瓶颈；
+    改为每次领取一批候选，锁只在批次边界出现一次。
+    """
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -174,15 +246,19 @@ class PasswordSource:
             self._it = iterator
             self._done = False
 
-    def next(self):
+    def next_batch(self, size):
         with self._lock:
             if self._done or self._it is None:
-                return None
+                return []
+            out = []
+            append = out.append
+            it = self._it
             try:
-                return next(self._it)
+                for _ in range(size):
+                    append(next(it))
             except StopIteration:
                 self._done = True
-                return None
+            return out
 
     def finish(self):
         with self._lock:
@@ -224,7 +300,6 @@ def download_dict(url, dest_path, progress_cb=None, timeout=25, retries=3):
                                     % (min(100, len(data) * 100 // total), len(data), total))
             # 部分源是 .gz 压缩
             if url.endswith(".gz"):
-                import io
                 data = bytearray(gzip.decompress(bytes(data)))
             with open(dest_path, "wb") as f:
                 f.write(data)
@@ -239,10 +314,25 @@ def download_dict(url, dest_path, progress_cb=None, timeout=25, retries=3):
     raise RuntimeError("下载失败（已重试 %d 次）：%s" % (retries, last_err))
 
 
+def wordlist_dir():
+    """字典目录：优先程序目录，不可写时回退到 %APPDATA%/ZipRecover/wordlists。"""
+    primary = os.path.join(app_dir(), "wordlists")
+    try:
+        os.makedirs(primary, exist_ok=True)
+        probe = os.path.join(primary, ".write_probe")
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("ok")
+        os.remove(probe)
+        return primary
+    except Exception:
+        fallback = os.path.join(os.path.dirname(config_path()), "wordlists")
+        os.makedirs(fallback, exist_ok=True)
+        return fallback
+
+
 def ensure_builtin_dict():
     """确保内置离线字典存在，返回其路径。"""
-    from pathlib import Path
-    folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wordlists")
+    folder = wordlist_dir()
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, "builtin_common.txt")
     # 内容变化时自动刷新（便于程序升级字典后更新缓存）
@@ -261,9 +351,10 @@ def ensure_builtin_dict():
 
 
 class CrackEngine:
-    def __init__(self, path, member, etype, source, num_threads):
+    def __init__(self, path, member, etype, source, num_threads, batch_size=DICT_BATCH):
         self.path, self.member, self.etype = path, member, etype
         self.source = source
+        self.batch_size = max(16, int(batch_size))
         self.num_threads = max(1, min(32, num_threads))
         self.stop_event = threading.Event()
         self.found_event = threading.Event()
@@ -272,9 +363,12 @@ class CrackEngine:
         self._lock = threading.Lock()
         self._threads = []
         self._start_time = None
+        # 滑动窗口测速：只保留最近几秒的采样点
+        self._samples = []
 
     def start(self):
         self._start_time = time.time()
+        self._samples = [(self._start_time, 0)]
         for _ in range(self.num_threads):
             t = threading.Thread(target=self._worker, daemon=True)
             t.start()
@@ -285,16 +379,22 @@ class CrackEngine:
         try:
             checker = PasswordChecker(self.path, self.member, self.etype)
             while not self.stop_event.is_set() and not self.found_event.is_set():
-                pwd = self.source.next()
-                if pwd is None:
+                batch = self.source.next_batch(self.batch_size)
+                if not batch:
                     break
-                with self._lock:
-                    self._tried += 1
-                if checker.check(pwd):
-                    self.found_pwd = pwd
-                    self.found_event.set()
-                    self.stop_event.set()
-                    break
+                local = 0
+                for pwd in batch:
+                    if self.stop_event.is_set() or self.found_event.is_set():
+                        break
+                    local += 1
+                    if checker.check(pwd):
+                        self.found_pwd = pwd
+                        self.found_event.set()
+                        self.stop_event.set()
+                        break
+                if local:
+                    with self._lock:
+                        self._tried += local
         finally:
             if checker:
                 checker.close()
@@ -303,11 +403,22 @@ class CrackEngine:
         self.stop_event.set()
         self.source.finish()
 
+    def _speed(self, now, tried):
+        """用最近 3 秒的采样计算瞬时速度，避免均值被启动初期拖慢。"""
+        self._samples.append((now, tried))
+        cutoff = now - 3.0
+        while len(self._samples) > 2 and self._samples[0][0] < cutoff:
+            self._samples.pop(0)
+        t0, n0 = self._samples[0]
+        dt = now - t0
+        return (tried - n0) / dt if dt > 0.2 else 0.0
+
     def stats(self):
-        elapsed = time.time() - self._start_time if self._start_time else 0.0
+        now = time.time()
+        elapsed = now - self._start_time if self._start_time else 0.0
         with self._lock:
             tried = self._tried
-        speed = tried / elapsed if elapsed > 0 else 0.0
+        speed = self._speed(now, tried) if elapsed > 0.3 else 0.0
         alive = any(t.is_alive() for t in self._threads) if self._threads else False
         done = self.found_event.is_set() or (bool(self._threads) and not alive)
         return {"tried": tried, "elapsed": elapsed, "speed": speed,
@@ -326,6 +437,8 @@ class App:
         self.engine = None
         self.total = 0
         self.zip_path = ""
+        self._ui_finished = False
+        self.settings = load_settings()
 
         style = ttk.Style()
         try:
@@ -354,6 +467,8 @@ class App:
         style.configure("Stop.TButton", font=("Microsoft YaHei UI", 11), padding=8)
 
         self._build_ui()
+        self._restore_settings()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(120, self._refresh)
 
     def _build_ui(self):
@@ -499,6 +614,54 @@ class App:
         self.btn_copy = ttk.Button(f5, text="复制密码", command=self._copy, state="disabled")
         self.btn_copy.pack(side="left", padx=(8, 0))
 
+    # ------------------------------------------------------------ 设置
+
+    def _restore_settings(self):
+        s = self.settings
+        try:
+            if s.get("threads"):
+                self.var_threads.set(str(s["threads"]))
+            if s.get("dict_path") and os.path.isfile(s["dict_path"]):
+                self.var_dict.set(s["dict_path"])
+            if s.get("encoding"):
+                self.var_enc.set(s["encoding"])
+            self.v_digit.set(bool(s.get("charset_digit", True)))
+            self.v_lower.set(bool(s.get("charset_lower", True)))
+            self.v_upper.set(bool(s.get("charset_upper", False)))
+            self.v_sym.set(bool(s.get("charset_symbol", False)))
+            if s.get("custom"):
+                self.var_custom.set(s["custom"])
+            if s.get("min_len"):
+                self.var_min.set(str(s["min_len"]))
+            if s.get("max_len"):
+                self.var_max.set(str(s["max_len"]))
+            if s.get("mode") == "brute":
+                self.var_nb.select(self.page_brute)
+            elif s.get("mode") == "dict":
+                self.var_nb.select(self.page_dict)
+        except Exception:
+            pass
+
+    def _collect_settings(self):
+        return {
+            "threads": self.var_threads.get(),
+            "dict_path": self.var_dict.get().strip(),
+            "encoding": self.var_enc.get(),
+            "charset_digit": self.v_digit.get(),
+            "charset_lower": self.v_lower.get(),
+            "charset_upper": self.v_upper.get(),
+            "charset_symbol": self.v_sym.get(),
+            "custom": self.var_custom.get(),
+            "min_len": self.var_min.get(),
+            "max_len": self.var_max.get(),
+            "mode": "brute" if self.var_nb.index(self.var_nb.select()) == 1 else "dict",
+        }
+
+    def _on_close(self):
+        save_settings(self._collect_settings())
+        self._stop()
+        self.root.destroy()
+
     # ------------------------------------------------------------ 事件
     def _choose_file(self):
         p = filedialog.askopenfilename(
@@ -531,7 +694,7 @@ class App:
         if idx < 0:
             messagebox.showwarning("提示", "请先选择一个字典源")
             return
-        folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wordlists")
+        folder = wordlist_dir()
         if idx >= len(ONLINE_DICTS):  # 内置离线字典
             path = ensure_builtin_dict()
             self.var_dict.set(path)
@@ -592,7 +755,7 @@ class App:
                 raise ValueError("无法读取字典：%s" % e)
             if self.total == 0:
                 raise ValueError("字典文件为空")
-            return dict_iterator(path, enc)
+            return dict_iterator(path, enc), DICT_BATCH
         else:  # 暴力
             chars = ""
             if self.v_digit.get():
@@ -614,14 +777,14 @@ class App:
             if not (1 <= lo <= hi <= 20):
                 raise ValueError("密码长度范围需在 1~20 之间，且最小值不大于最大值")
             self.total = sum(len(chars) ** n for n in range(lo, hi + 1))
-            return brute_iterator(chars, lo, hi)
+            return brute_iterator(chars, lo, hi), BRUTE_BATCH
 
     def _start(self):
         if not self.zip_path:
             messagebox.showwarning("提示", "请先选择目标压缩包")
             return
         try:
-            src = self._build_source()
+            src, batch_size = self._build_source()
         except ValueError as e:
             messagebox.showwarning("参数错误", str(e))
             return
@@ -632,13 +795,16 @@ class App:
             threads = 8
         source = PasswordSource()
         source.set(src)
-        self.engine = CrackEngine(self.zip_path, member, etype, source, threads)
+        self.engine = CrackEngine(self.zip_path, member, etype, source, threads, batch_size)
         try:
             self.engine.start()
         except Exception as e:
             messagebox.showerror("启动失败", str(e))
             self.engine = None
             return
+        self._ui_finished = False
+        save_settings(self._collect_settings())
+        self.pb["value"] = 0
         self.var_status.set("正在恢复密码…")
         self.var_result.set("（破解中…）")
         self.btn_copy.config(state="disabled")
@@ -649,6 +815,8 @@ class App:
         if self.engine:
             self.engine.stop()
             self.var_status.set("已手动停止")
+            self.btn_start.config(state="normal")
+            self.btn_stop.config(state="disabled")
 
     def _copy(self):
         pwd = self.engine.found_pwd if self.engine else None
@@ -661,23 +829,36 @@ class App:
         if self.engine:
             s = self.engine.stats()
             tried = s["tried"]
-            self.var_stat.set("已尝试: %s    速度: %s 次/秒    用时: %s"
-                              % (f"{tried:,}", f"{s['speed']:,.0f}",
-                                 self._fmt_time(s["elapsed"])))
+            eta = ""
+            if self.total and s["speed"] > 1:
+                remain = max(0, self.total - tried) / s["speed"]
+                eta = "    预计剩余: %s" % self._fmt_time(remain)
+            total_txt = ""
+            if self.total:
+                total_txt = " / %,d (%.2f%%)" % (self.total, min(100.0, tried / self.total * 100)) \
+                    if self.total else ""
+            self.var_stat.set("已尝试: %s%s    速度: %s 次/秒    用时: %s%s"
+                              % (f"{tried:,}", total_txt, f"{s['speed']:,.0f}",
+                                 self._fmt_time(s["elapsed"]), eta))
             if self.total:
                 pct = min(100.0, tried / self.total * 100)
                 self.pb["value"] = pct
             if s["found"]:
-                self.var_status.set("✅ 密码已找到！")
-                self.var_result.set("密码: " + s["pwd"])
-                self.btn_copy.config(state="normal")
-                self.btn_start.config(state="disabled")
-                self.btn_stop.config(state="disabled")
+                if not self._ui_finished:
+                    self._ui_finished = True
+                    self.var_status.set("✅ 密码已找到！")
+                    self.var_result.set("密码: " + s["pwd"])
+                    self.btn_copy.config(state="normal")
+                    self.btn_start.config(state="normal")
+                    self.btn_stop.config(state="disabled")
+                    self.pb["value"] = 100
             elif s["done"]:
-                if self.var_status.get() != "已手动停止":
-                    self.var_status.set("❌ 未找到匹配密码，可调整字典/字符集后重试")
-                self.btn_start.config(state="normal")
-                self.btn_stop.config(state="disabled")
+                if not self._ui_finished:
+                    self._ui_finished = True
+                    if self.var_status.get() != "已手动停止":
+                        self.var_status.set("❌ 未找到匹配密码，可调整字典/字符集后重试")
+                    self.btn_start.config(state="normal")
+                    self.btn_stop.config(state="disabled")
         self.root.after(120, self._refresh)
 
     @staticmethod
@@ -687,8 +868,13 @@ class App:
 
 
 def main():
-    enable_dpi_awareness()
+    if sys.platform == "win32":
+        enable_dpi_awareness()
     root = tk.Tk()
+    try:
+        root.iconname(APP_TITLE)
+    except Exception:
+        pass
     App(root)
     root.mainloop()
 
