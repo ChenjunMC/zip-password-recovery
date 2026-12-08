@@ -2,6 +2,7 @@
 """验证核心破解引擎：字典攻击 + 暴力破解，覆盖 AES 与 ZipCrypto。
 
 v1.2 起额外覆盖：批量候选分发、未加密包识别、字典未命中的收敛。
+v1.3 起额外覆盖：拖拽路径解析与命令行参数解析。
 """
 import os
 import sys
@@ -20,6 +21,7 @@ if hasattr(sys.stdout, "reconfigure"):
 from zip_recover import (
     inspect_archive, PasswordSource, CrackEngine,
     dict_iterator, brute_iterator, ENCRYPT_AES, ENCRYPT_ZIPCRYPTO,
+    parse_drop_paths, _initial_target_from_argv,
 )
 
 BASE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "samples")
@@ -116,6 +118,29 @@ while True:
 ok6 = got == list(range(1000))
 print("[%s] 批量分发完整性 | 共 %d 条" % ("PASS" if ok6 else "FAIL", len(got)))
 results.append(ok6)
+
+# 7. 拖拽路径解析：花括号包裹、空格分隔、反斜杠转义
+drop_cases = [
+    ("{C:/a b/x.zip}", ["C:/a b/x.zip"]),
+    ("/tmp/a.zip /tmp/b.txt", ["/tmp/a.zip", "/tmp/b.txt"]),
+    ("{/tmp/a b.zip} {/tmp/c d.txt}", ["/tmp/a b.zip", "/tmp/c d.txt"]),
+    ("/tmp/with\\ space.zip", ["/tmp/with space.zip"]),
+    ("", []),
+    ("{/tmp/unclosed.zip", ["/tmp/unclosed.zip"]),
+]
+ok7 = all(parse_drop_paths(src) == exp for src, exp in drop_cases)
+bad = [(s, parse_drop_paths(s)) for s, e in drop_cases if parse_drop_paths(s) != e]
+print("[%s] 拖拽路径解析 | %d 组用例%s"
+      % ("PASS" if ok7 else "FAIL", len(drop_cases), "" if ok7 else " 异常: %s" % bad))
+results.append(ok7)
+
+# 8. 命令行参数（把文件拖到 exe 图标上启动）
+sample_zip = os.path.join(BASE, "zipcrypto_abc.zip")
+ok8 = (_initial_target_from_argv(["--flag", sample_zip]) == sample_zip
+       and _initial_target_from_argv(["/no/such/file.zip"]) is None
+       and _initial_target_from_argv([]) is None)
+print("[%s] 命令行参数解析" % ("PASS" if ok8 else "FAIL"))
+results.append(ok8)
 
 print("\n总计: %d/%d 通过" % (sum(results), len(results)))
 sys.exit(0 if all(results) else 1)

@@ -1,7 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-压缩包密码恢复工具 v1.2
+压缩包密码恢复工具 v1.3
 支持 ZIP (ZipCrypto / AES) 的字典攻击与多线程暴力破解。
+
+v1.3 更新：
+  - 支持把 ZIP 直接拖进窗口载入并自动解析；拖 .txt 则作为字典载入
+  - 支持把 ZIP 拖到 exe 图标上启动即载入（命令行参数）
 
 v1.2 更新：
   - 候选密码按批分发，消除逐条加锁的线程争用，多核吞吐显著提升
@@ -37,7 +41,17 @@ except ImportError:
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-VERSION = "1.2"
+# 拖拽支持：tkinterdnd2 基于 Tcl 的 tkdnd 扩展。
+# 未安装时程序照常运行，只是不支持拖拽（可用「浏览...」按钮选文件）。
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+    HAS_DND = True
+except Exception:  # ImportError 或 tkdnd 库加载失败
+    DND_FILES = None
+    TkinterDnD = None
+    HAS_DND = False
+
+VERSION = "1.3"
 APP_TITLE = "压缩包密码恢复工具 v%s" % VERSION
 AUTHOR = "by ChenjunMC"
 
@@ -428,6 +442,52 @@ class CrackEngine:
 
 # ---------------------------------------------------------------- GUI
 
+def parse_drop_paths(data):
+    """解析 tkdnd 拖拽事件里的路径串。
+
+    tkdnd 用空格分隔多个文件，含空格/花括号的路径会用 {} 包起来，
+    少数平台还会用反斜杠转义。这里按它的规则还原成路径列表。
+    """
+    paths = []
+    buf = []
+    i = 0
+    n = len(data)
+    while i < n:
+        ch = data[i]
+        if ch == "{":
+            end = data.find("}", i + 1)
+            if end == -1:  # 花括号不配对，剩下的整体当作一个路径
+                buf.append(data[i + 1:])
+                i = n
+            else:
+                paths.append(data[i + 1:end])
+                i = end + 1
+        elif ch == " ":
+            if buf:
+                paths.append("".join(buf))
+                buf = []
+            i += 1
+        elif ch == "\\" and i + 1 < n and data[i + 1] in " {}":
+            buf.append(data[i + 1])  # 转义的空格/花括号
+            i += 2
+        else:
+            buf.append(ch)
+            i += 1
+    if buf:
+        paths.append("".join(buf))
+    return [p for p in (s.strip() for s in paths) if p]
+
+
+def create_root():
+    """优先用支持拖拽的根窗口，失败则退回普通 Tk。"""
+    if HAS_DND:
+        try:
+            return TkinterDnD.Tk()
+        except Exception:
+            pass
+    return tk.Tk()
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -437,6 +497,7 @@ class App:
         self.engine = None
         self.total = 0
         self.zip_path = ""
+        self._info_before_drag = None
         self._ui_finished = False
         self.settings = load_settings()
 
@@ -468,6 +529,7 @@ class App:
 
         self._build_ui()
         self._restore_settings()
+        self._enable_dnd()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(120, self._refresh)
 
@@ -491,13 +553,15 @@ class App:
                   style="Hint.TLabel").pack(anchor="w")
 
         # --- 目标文件 ---
-        f1 = ttk.LabelFrame(main, text=" ① 目标压缩包 ", style="Card.TLabelframe", padding=10)
+        f1 = ttk.LabelFrame(main, text=" ① 目标压缩包（把 ZIP 拖进窗口即可载入） ",
+                            style="Card.TLabelframe", padding=10)
         f1.pack(fill="x", pady=(12, 0))
         self.var_path = tk.StringVar()
         ttk.Entry(f1, textvariable=self.var_path, font=("Microsoft YaHei UI", 10)).pack(
             side="left", fill="x", expand=True, ipady=4)
         ttk.Button(f1, text="浏览...", command=self._choose_file).pack(side="left", padx=(8, 0))
-        self.var_info = tk.StringVar(value="尚未选择文件（支持 .zip，含 AES / ZipCrypto 加密）")
+        self.var_info = tk.StringVar(
+            value="尚未选择文件（支持 .zip；拖入 .txt 可当作字典）")
         ttk.Label(f1, textvariable=self.var_info, style="Hint.TLabel").pack(
             fill="x", pady=(6, 0))
 
@@ -667,22 +731,117 @@ class App:
         p = filedialog.askopenfilename(
             title="选择加密的 ZIP 压缩包",
             filetypes=[("ZIP 压缩包", "*.zip"), ("所有文件", "*.*")])
-        if not p:
-            return
+        if p:
+            self.load_file(p)
+
+    def load_file(self, path):
+        """解析并载入目标压缩包；浏览按钮、拖拽、命令行参数共用此入口。"""
+        if self._is_running():
+            messagebox.showwarning("正在破解",
+                                  "请先点击「停止」结束当前任务，再更换文件。")
+            return False
+        path = (path or "").strip().strip('"')
+        if not path or not os.path.isfile(path):
+            messagebox.showerror("文件不存在", "找不到该文件：\n%s" % path)
+            return False
         if pyzipper is None:
             messagebox.showwarning("依赖缺失", "未安装 pyzipper，AES 加密包将无法处理。")
         try:
-            count, etype, member = inspect_archive(p)
+            count, etype, member = inspect_archive(path)
         except Exception as e:
             messagebox.showerror("无法读取", "该文件不是有效的 ZIP 压缩包：\n%s" % e)
-            return
+            return False
         if count == 0:
             messagebox.showinfo("未加密", "该压缩包没有密码保护，无需恢复。")
-            return
-        self.zip_path = p
-        self.var_path.set(p)
+            return False
+        self.zip_path = path
+        self.var_path.set(path)
         self.var_info.set("加密类型: %s   |   加密文件数: %d   |   校验目标: %s"
                           % (etype, count, member))
+        return True
+
+    def load_dict_file(self, path):
+        """把拖进来的文本文件当作密码字典。"""
+        path = (path or "").strip().strip('"')
+        if not path or not os.path.isfile(path):
+            return False
+        self.var_dict.set(path)
+        try:
+            self.var_nb.select(self.page_dict)
+        except Exception:
+            pass
+        self.var_status.set("已载入字典：%s" % os.path.basename(path))
+        return True
+
+    def _is_running(self):
+        try:
+            return str(self.btn_stop["state"]) == "normal"
+        except Exception:
+            return False
+
+    # ------------------------------------------------------------ 拖拽
+    def _enable_dnd(self):
+        """把整个窗口注册成拖放目标。
+
+        ttk 的每个控件都是独立窗口，拖到子控件上时事件由子控件接收，
+        所以需要递归注册，才能做到「拖到界面任意位置都生效」。
+        """
+        if not HAS_DND:
+            return
+        self._info_before_drag = None
+        for widget in self._walk_widgets(self.root):
+            try:
+                widget.drop_target_register(DND_FILES)
+                widget.dnd_bind("<<Drop>>", self._on_drop)
+                widget.dnd_bind("<<DropEnter>>", self._on_drag_enter)
+                widget.dnd_bind("<<DropLeave>>", self._on_drag_leave)
+            except Exception:
+                continue
+
+    def _walk_widgets(self, widget):
+        yield widget
+        try:
+            children = widget.winfo_children()
+        except Exception:
+            return
+        for child in children:
+            yield from self._walk_widgets(child)
+
+    def _on_drag_enter(self, event):
+        if self._info_before_drag is None:
+            self._info_before_drag = self.var_info.get()
+        self.var_info.set("松开鼠标即可载入（ZIP 作为目标包，TXT 作为字典）")
+
+    def _on_drag_leave(self, event):
+        if self._info_before_drag is not None:
+            self.var_info.set(self._info_before_drag)
+            self._info_before_drag = None
+
+    def _on_drop(self, event):
+        if self._info_before_drag is not None:
+            self.var_info.set(self._info_before_drag)
+            self._info_before_drag = None
+
+        paths = parse_drop_paths(event.data or "")
+        if not paths:
+            return
+        if self._is_running():
+            messagebox.showwarning("正在破解",
+                                  "请先点击「停止」结束当前任务，再拖入新文件。")
+            return
+
+        # 第一个 .zip 作为目标包；没有 zip 时把文本文件当字典
+        target = next((p for p in paths if p.lower().endswith(".zip")), None)
+        if target:
+            self.load_file(target)
+            return
+        text = next((p for p in paths
+                     if p.lower().endswith((".txt", ".dic", ".lst"))), None)
+        if text:
+            self.load_dict_file(text)
+            return
+        messagebox.showinfo("不支持的文件",
+                            "请拖入 .zip 压缩包（作为目标），或 .txt 字典文件。")
 
     def _choose_dict(self):
         p = filedialog.askopenfilename(title="选择密码字典", filetypes=[("文本文件", "*.txt"), ("所有文件", "*.*")])
@@ -867,15 +1026,29 @@ class App:
         return "%02d:%02d:%02d" % (sec // 3600, (sec % 3600) // 60, sec % 60)
 
 
+def _initial_target_from_argv(argv):
+    """把文件拖到 exe 图标上启动时，文件路径会作为命令行参数传进来。"""
+    for arg in argv:
+        if arg.startswith("-"):
+            continue
+        candidate = arg.strip().strip('"')
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
 def main():
     if sys.platform == "win32":
         enable_dpi_awareness()
-    root = tk.Tk()
+    root = create_root()
     try:
         root.iconname(APP_TITLE)
     except Exception:
         pass
-    App(root)
+    app = App(root)
+    initial = _initial_target_from_argv(sys.argv[1:])
+    if initial:
+        root.after(200, lambda: app.load_file(initial))
     root.mainloop()
 
 

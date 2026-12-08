@@ -5,14 +5,22 @@ import os
 
 block_cipher = None
 
+# tkinterdnd2 自带各平台的 tkdnd 二进制，必须一并打包，否则拖拽在 exe 里会失效
+datas = [
+    ('wordlists/builtin_common.txt', 'wordlists'),
+]
+try:
+    from PyInstaller.utils.hooks import collect_data_files
+    datas += collect_data_files('tkinterdnd2')
+except Exception as exc:  # 未安装 tkinterdnd2 时仍可构建，只是没有拖拽
+    print('WARN: tkinterdnd2 数据未收集 ->', exc)
+
 a = Analysis(
     ['zip_recover.py'],
     pathex=[os.path.abspath('.')],
     binaries=[],
-    datas=[
-        ('wordlists/builtin_common.txt', 'wordlists'),
-    ],
-    hiddenimports=['pyzipper'],
+    datas=datas,
+    hiddenimports=['pyzipper', 'tkinterdnd2'],
     hookspath=[],
     runtime_hooks=[],
     excludes=['numpy', 'pandas', 'matplotlib', 'PIL', 'scipy'],
