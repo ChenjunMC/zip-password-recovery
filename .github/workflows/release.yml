@@ -35,6 +35,31 @@ jobs:
       - name: Build EXE
         run: pyinstaller --noconfirm --clean zip_recover.spec
 
+      # 拖拽依赖 tkdnd 的 Tcl 脚本与 dll，漏打包时 exe 不报错但拖拽静默失效，
+      # 所以构建后直接翻 exe 内部归档，确认这些文件确实在里面。
+      - name: Verify EXE bundles tkdnd
+        shell: pwsh
+        run: |
+          @'
+          import sys
+          from PyInstaller.archive.readers import CArchiveReader
+
+          archive = CArchiveReader("dist/zip_recover.exe")
+          toc = archive.toc
+          names = list(toc.keys()) if hasattr(toc, "keys") else [t[0] for t in toc]
+          hits = [n for n in names if "tkdnd" in n.lower()]
+          print("archive entries:", len(names))
+          for n in hits[:8]:
+              print("  ", n)
+          print("tkdnd entries:", len(hits))
+          dlls = [n for n in hits if n.lower().endswith(".dll")]
+          print("tkdnd dlls:", len(dlls))
+          if not hits or not dlls:
+              print("ERROR: tkdnd 未被打包，exe 中的拖拽会失效")
+              sys.exit(1)
+          '@ | Out-File -Encoding utf8 verify_exe.py
+          python verify_exe.py
+
       - name: Rename artifact
         shell: pwsh
         run: |
