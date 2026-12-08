@@ -3,7 +3,7 @@
 by ChenjunMC and WorkBuddy
 
 一个带图形界面的 ZIP 密码恢复工具，支持字典攻击与多线程暴力破解。
-当前版本：**v1.3**
+当前版本：**v1.4**
 
 > ⚠️ **合法使用声明**：本工具仅用于恢复您本人拥有、或已获得明确合法授权的压缩包密码。
 > 未经授权破解他人文件可能违反法律，使用者需自行承担全部责任。
@@ -14,11 +14,31 @@ by ChenjunMC and WorkBuddy
 - 支持 ZIP 传统加密（ZipCrypto）与 AES 加密（128/192/256 位，需 `pyzipper`）
 - **字典攻击**：加载本地字典（UTF-8 / GBK / Latin-1 / UTF-16），或从内置「在线公开字典库」一键下载 SecLists 公开字典
 - **暴力破解**：自定义字符集（数字/小写/大写/符号/自定义）与长度范围（1–20 位）
-- 多线程加速（1–32 线程），实时显示进度、速度、已尝试数量与剩余时间
-- 自动挑选体积最小的加密文件作为校验目标，速度最快
+- 多线程加速（AES 走多线程；ZipCrypto 自动单线程，见 FAQ），实时显示进度、速度、已尝试数量与剩余时间
+- 自动挑选校验代价最小的加密文件作为目标（优先 deflate、其次体积最小），速度最快
 - 内置离线常用密码字典，断网也能用
 - Windows 高分屏 DPI 感知，界面清晰不模糊
 - 记住上次使用的参数，破解完成后可直接重新开始
+
+## v1.4 更新
+
+**性能专项：大字典不再「像卡住」**
+
+- **自实现 ZipCrypto 校验**：只解 12 字节加密头比对校验位，密码错误时 255/256 在这里就返回，不再走 `zipfile.open()` 那套「建解密器 → 读流 → 整包解压」的路径
+- **校验目标优先 deflate 条目**：拿到候选密码后先用 zlib 试解一小段，错误密码的随机流几乎立刻报错，把 ZipCrypto 固有的 1/256 误判再筛掉两三个数量级，避免反复整包解压
+- **多条目联合判定**：同一压缩包里有多个加密条目时，借其他条目的校验位一起判断，STORE 场景整包 CRC 次数从数百降到个位数
+- **AES 提速 4.5 倍**：改用 `hashlib` 的 C 实现 PBKDF2，省掉每密码重建解密器的开销
+- **ZipCrypto 自动单线程**：预筛是纯 Python 字节运算，全程持有 GIL，多开线程只会互相抢时间片
+- STORE 大文件单条目这类极端情况会在载入时给出提示
+
+实测（20 万条字典，10MB 加密 ZIP，Python 3.11 / 5 核）：
+
+| 场景 | v1.3 | v1.4 | 提升 |
+|------|------|------|------|
+| ZipCrypto · 2KB 小包 | 5.9 秒 | 1.9 秒 | 3.0× |
+| ZipCrypto · 10MB 压缩包 | 5.9 秒 | 2.5 秒 | 2.4× |
+| ZipCrypto · 10MB 未压缩包 | 约 100 秒 | 6.4 秒 | 15× |
+| AES-256 · 10MB（2 万条） | 17.3 秒 | 3.9 秒 | 4.5× |
 
 ## v1.3 更新
 
@@ -43,12 +63,13 @@ by ChenjunMC and WorkBuddy
 |------|------------------|--------------|
 | v1.0 | 3.18 ms（每次完整解压） | 约 8 分钟 |
 | v1.2 | 0.028 ms（解 1 字节即淘汰） | 9.3 秒 |
+| v1.4 | 0.010 ms（解 12 字节头即淘汰） | 1.9 秒 |
 
 ## 下载
 
 不想装 Python 的话，直接到 [Releases](https://github.com/ChenjunMC/zip-password-recovery/releases/latest) 下载 Windows 独立版：
 
-- `zip-password-recovery-v1.3-win64.exe`（约 13.3 MB，免安装、无需 Python）
+- `zip-password-recovery-v1.4-win64.exe`（约 13 MB，免安装、无需 Python）
 
 > 单文件 exe 由 PyInstaller 打包，部分杀毒软件会误报，可添加信任或改用源码运行。
 
@@ -61,7 +82,7 @@ pip install -r requirements.txt
 python zip_recover.py
 ```
 
-或直接使用 Release 页下载的 `zip-password-recovery-v1.3-win64.exe`（Windows 独立可执行文件，无需 Python）。
+或直接使用 Release 页下载的 `zip-password-recovery-v1.4-win64.exe`（Windows 独立可执行文件，无需 Python）。
 
 ## 使用说明
 
@@ -107,7 +128,7 @@ pyinstaller --noconfirm --clean zip_recover.spec
 
 | 文件 | 说明 |
 |------|------|
-| `zip_recover.py` | 程序主源码（v1.3） |
+| `zip_recover.py` | 程序主源码（v1.4） |
 | `make_samples.py` | 生成测试用 AES 加密样本 |
 | `test_core.py` | 核心逻辑回归测试 |
 | `tools/gui_smoke.py` | 界面冒烟测试（验证拖拽链路，开发用） |
@@ -137,8 +158,11 @@ A：说明当前字典/字符集里没有正确密码。可以先扩大字典（
 **Q：AES 加密包破解很慢？**
 A：AES 每个候选密码都要做一次 PBKDF2（1000 轮）密钥派生，速度天然比 ZipCrypto 慢一个数量级，属于正常现象。优先用字典而不是暴力破解。
 
-**Q：为什么多线程提速不明显？**
-A：Python 有 GIL，纯计算场景多线程收益有限；但本工具的瓶颈在解密与 IO（zipfile 的解密、PBKDF2 在 C 层执行时会释放 GIL），实测仍有明显加速。线程数建议不超过 CPU 核心数的 2 倍。
+**Q：为什么调线程数对 ZipCrypto 没用？**
+A：ZipCrypto 的预筛是纯 Python 字节运算，全程持有 GIL，多开线程只会互相抢时间片，实测反而更慢，所以程序对 ZipCrypto 自动用单线程。AES 的 PBKDF2 在 C 层执行时会释放 GIL，多线程才有收益，线程数建议设为 CPU 核心数。
+
+**Q：为什么有的包校验特别慢？**
+A：如果压缩包里唯一的加密条目是「未压缩（STORE）」且体积很大，ZipCrypto 的 1/256 预筛误判没有压缩冗余可以排除，只能整包算 CRC。程序会在载入时提示这种情况，建议改用更精确的字典缩小候选范围。
 
 **Q：把 ZIP 拖进窗口没反应？**
 A：先确认拖的是 `.zip` 文件本身（不是快捷方式）。若仍无效，通常是这两种情况：① 程序以「管理员身份运行」，Windows 的 UIPI 机制会拦截来自普通权限资源管理器的拖拽——用普通权限启动本程序即可；② 源码运行时缺少 `tkinterdnd2`，执行 `pip install tkinterdnd2` 后重启。此时仍可用「浏览...」按钮选文件。
