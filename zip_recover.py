@@ -1,7 +1,14 @@
 # -*- coding: utf-8 -*-
 """
-压缩包密码恢复工具 v1.4
+压缩包密码恢复工具 v1.5
 支持 ZIP (ZipCrypto / AES) 的字典攻击与多线程暴力破解。
+
+v1.5 更新：
+  - 打包配置去除 UPX 压缩，补齐版本信息资源、应用清单与图标，
+    减少 Windows Defender / SmartScreen 的误报（UPX 是误报重灾区）
+  - 新增免安装文件夹版（onedir）：不落临时目录、启动更快、误报更低
+  - 窗口与任务栏使用自己的图标，不再是 Python 默认图标
+  - 应用清单显式声明 asInvoker，运行时不触发 UAC
 
 v1.4 更新：
   - 自实现 ZipCrypto 校验：只解 12 字节头比对校验位，大字典速度提升约 3 倍
@@ -64,7 +71,7 @@ except Exception:  # ImportError 或 tkdnd 库加载失败
     TkinterDnD = None
     HAS_DND = False
 
-VERSION = "1.4"
+VERSION = "1.5"
 APP_TITLE = "压缩包密码恢复工具 v%s" % VERSION
 AUTHOR = "by ChenjunMC"
 
@@ -742,14 +749,29 @@ def parse_drop_paths(data):
     return [p for p in (s.strip() for s in paths) if p]
 
 
+def resource_path(*parts):
+    """打包成 exe 后资源在 _MEIPASS 下，源码运行时在同目录。"""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, *parts)
+
+
 def create_root():
     """优先用支持拖拽的根窗口，失败则退回普通 Tk。"""
+    root = None
     if HAS_DND:
         try:
-            return TkinterDnD.Tk()
+            root = TkinterDnD.Tk()
         except Exception:
-            pass
-    return tk.Tk()
+            root = None
+    if root is None:
+        root = tk.Tk()
+    try:
+        ico = resource_path("assets", "app.ico")
+        if os.path.exists(ico):
+            root.iconbitmap(default=ico)
+    except Exception:
+        pass
+    return root
 
 
 class App:

@@ -32,50 +32,85 @@ jobs:
       - name: Run core tests
         run: python test_core.py
 
-      - name: Build EXE
-        run: pyinstaller --noconfirm --clean zip_recover.spec
-
-      # 拖拽依赖 tkdnd 的 Tcl 脚本与 dll，漏打包时 exe 不报错但拖拽静默失效，
-      # 所以构建后直接翻 exe 内部归档，确认这些文件确实在里面。
-      - name: Verify EXE bundles tkdnd
+      - name: Resolve version
         shell: pwsh
         run: |
-          @'
-          import sys
-          from PyInstaller.archive.readers import CArchiveReader
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $v = "${{ github.ref_name }}".TrimStart("v")
+          } else {
+            $v = "dev"
+          }
+          "VERSION=$v" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "build version: $v"
 
-          archive = CArchiveReader("dist/zip_recover.exe")
-          toc = archive.toc
-          names = list(toc.keys()) if hasattr(toc, "keys") else [t[0] for t in toc]
-          hits = [n for n in names if "tkdnd" in n.lower()]
-          print("archive entries:", len(names))
-          for n in hits[:8]:
-              print("  ", n)
-          print("tkdnd entries:", len(hits))
-          dlls = [n for n in hits if n.lower().endswith(".dll")]
-          print("tkdnd dlls:", len(dlls))
-          if not hits or not dlls:
-              print("ERROR: tkdnd 未被打包，exe 中的拖拽会失效")
-              sys.exit(1)
-          '@ | Out-File -Encoding utf8 verify_exe.py
-          python verify_exe.py
+      # 单文件版：一个 exe，方便携带，但每次启动要解压到临时目录
+      - name: Build onefile EXE
+        run: pyinstaller --noconfirm --clean --distpath dist/onefile --workpath build/onefile zip_recover.spec
 
-      - name: Rename artifact
+      # 文件夹版：直接运行不落临时目录，启动快、杀软误报更低
+      - name: Build onedir folder
+        env:
+          ZR_ONEDIR: "1"
+        run: pyinstaller --noconfirm --clean --distpath dist/onedir --workpath build/onedir zip_recover.spec
+
+      # 打包参数（图标 / 版本资源 / 清单 / 关 UPX）失效时构建不会报错，
+      # 只会静默地把误报风险带回来；拖拽依赖的 tkdnd 也一样，
+      # 漏打包不报错但拖拽静默失效。所以直接翻二进制验证。
+      - name: Verify artifacts
+        run: |
+          python tools/verify_exe.py dist/onefile/zip_recover.exe --mode onefile
+          python tools/verify_exe.py dist/onedir/zip_recover/zip_recover.exe --mode onedir
+
+      - name: Package
         shell: pwsh
         run: |
-          $ver = "${{ github.ref_name }}".TrimStart("v")
-          Copy-Item dist\zip_recover.exe "dist\zip-password-recovery-v$ver-win64.exe"
+          $v = $env:VERSION
+          $pkg = "dist/pkg"
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+
+          # 单文件版
+          Copy-Item dist/onefile/zip_recover.exe "$pkg/zip-password-recovery-v$v-win64.exe" -Force
+
+          # 文件夹版：exe + _internal + 说明，整体压成一个 zip
+          $root = "$pkg/zip-password-recovery-v$v-win64"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          Copy-Item dist/onedir/zip_recover/* $root -Recurse -Force
+          Copy-Item README-FIRST.txt $root -Force
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zipPath = Join-Path (Resolve-Path $pkg).Path "zip-password-recovery-v$v-win64.zip"
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            (Resolve-Path $root).Path,
+            $zipPath,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $true
+          )
+          # 顶层目录已经在 zip 里，中间目录不必留在发布物中
+          Remove-Item $root -Recurse -Force
+
+          Get-ChildItem $pkg | Format-Table Name, Length
+
+      - name: Checksums
+        shell: pwsh
+        run: |
+          $pkg = "dist/pkg"
+          $lines = @()
+          Get-ChildItem $pkg -File | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            $lines += "$h  $($_.Name)"
+          }
+          $lines | Out-File -FilePath "$pkg/SHA256SUMS.txt" -Encoding ascii
+          Get-Content "$pkg/SHA256SUMS.txt"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: zip-recover-exe
-          path: dist/zip-password-recovery-v*-win64.exe
+          path: dist/pkg/*
 
       - name: Create Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/zip-password-recovery-v*-win64.exe
-          generate_release_notes: true
+          files: dist/pkg/*
           body_path: RELEASE_NOTES.md

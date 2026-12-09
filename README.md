@@ -3,7 +3,7 @@
 by ChenjunMC and WorkBuddy
 
 一个带图形界面的 ZIP 密码恢复工具，支持字典攻击与多线程暴力破解。
-当前版本：**v1.4**
+当前版本：**v1.5**
 
 > ⚠️ **合法使用声明**：本工具仅用于恢复您本人拥有、或已获得明确合法授权的压缩包密码。
 > 未经授权破解他人文件可能违反法律，使用者需自行承担全部责任。
@@ -19,6 +19,24 @@ by ChenjunMC and WorkBuddy
 - 内置离线常用密码字典，断网也能用
 - Windows 高分屏 DPI 感知，界面清晰不模糊
 - 记住上次使用的参数，破解完成后可直接重新开始
+
+## v1.5 更新
+
+**打包专项：让 Windows 少弹几次「未知发布者」**
+
+上一个版本不少反馈是「Edge 下载要确认三次，运行还要确认三次」。那不是程序有病毒，
+是未签名的 exe 在 Windows 上的固有待遇。这一版把能免费改善的部分都做了：
+
+- **去掉 UPX 压缩**：UPX 是被杀软误报的重灾区，大量恶意样本靠它藏身。体积从约 13 MB 涨到约 20 MB，换来误报大幅减少
+- **补齐版本资源**：exe 属性里终于有产品名、公司、版本、版权，不再是「一片空白」
+- **自带启动清单**：显式声明 `asInvoker`，运行时不请求管理员权限，也就不会弹 UAC（顺带避免了提权后拖拽失效）
+- **自己的图标**：不再是 PyInstaller 默认图标
+- **新增免安装文件夹版**：直接运行、不往临时目录解压，启动从 3 秒降到 1 秒内，误报率也更低
+- 发布时附带 `SHA256SUMS.txt`，可自行校验文件完整性
+
+> 说明：**代码签名证书是唯一能彻底消除提示的办法**，个人项目通常不买（每年几百到几千元）。
+> 上面这些改动能把「确认三次」压到「一次」，剩下的那一次是 SmartScreen 对未签名程序的固定动作，
+> 详见下方 [Windows 安全提示](#windows-安全提示)。
 
 ## v1.4 更新
 
@@ -69,9 +87,59 @@ by ChenjunMC and WorkBuddy
 
 不想装 Python 的话，直接到 [Releases](https://github.com/ChenjunMC/zip-password-recovery/releases/latest) 下载 Windows 独立版：
 
-- `zip-password-recovery-v1.4-win64.exe`（约 13 MB，免安装、无需 Python）
+| 文件 | 大小 | 说明 |
+|------|------|------|
+| `zip-password-recovery-v1.5-win64.zip` | 约 20 MB | **推荐**。免安装文件夹版，解压即用，启动快、误报少 |
+| `zip-password-recovery-v1.5-win64.exe` | 约 20 MB | 单文件版，方便携带；每次启动要解压到临时目录，慢 2–4 秒 |
+| `SHA256SUMS.txt` | 1 KB | 两个产物的 SHA-256，可校验完整性 |
 
-> 单文件 exe 由 PyInstaller 打包，部分杀毒软件会误报，可添加信任或改用源码运行。
+两者功能完全一样。文件夹版压缩包里带有 `README-FIRST.txt`，写清了被 Windows 拦下来时怎么放行。
+
+> 本程序是开源项目、没有购买代码签名证书，Windows 首次运行时会提示「未知发布者」。
+> 这是所有未签名程序的固定待遇，不代表文件有问题。放行方法见 [Windows 安全提示](#windows-安全提示)。
+
+## Windows 安全提示
+
+### 为什么会被拦
+
+Windows 有两个独立机制：
+
+- **SmartScreen**：看「这个 exe 有没有数字签名 + 有没有足够的下载声誉」。未签名的新文件一律提示，跟内容无关
+- **Defender 启发式**：看「像不像恶意软件」。PyInstaller 单文件版会把自己解压到临时目录再执行，UPX 压缩同样是被重点盯上的特征
+
+三个现实因素叠加，就变成了「下载确认三次、运行再确认三次」：
+
+1. 没有代码签名证书
+2. 每个版本重新构建，哈希变了，之前积累的声誉清零
+3. 下载量远达不到「被广泛使用」的阈值
+
+v1.5 已经把第 2、3 点之外能做的都做了（关 UPX、补版本资源、加清单、换图标、提供文件夹版）。
+**剩下那一两次提示只有签名证书能彻底消掉。**
+
+### 怎么放行
+
+| 场景 | 操作 |
+|------|------|
+| Edge 下载时提示「不常下载」 | 下载项右侧「…」→「保留」→ 确认「仍然保留」 |
+| 双击时提示「Windows 已保护你的电脑」 | 「更多信息」→「仍要运行」 |
+| 文件被 Defender 直接隔离 | 安全中心 → 病毒和威胁防护 → 保护历史记录 → 找到该文件 →「操作」→「允许在设备上保留」 |
+
+### 一次性跳过（推荐）
+
+下载完 zip 后**先别解压**：右键 zip →「属性」→ 最下方勾选「解除锁定」→ 确定，然后再解压。
+
+这样解压出来的文件不带「来自 Internet」标记（Mark-of-the-Web），SmartScreen 不会再检查，
+以后每次打开都不会提示。已经解压的，对单个 exe 做同样操作也有效。
+
+### 想彻底解决
+
+开源项目可以申请免费或低价的代码签名：
+
+- [SignPath Foundation](https://signpath.org/)：面向开源项目的免费签名服务，需要项目有一定活跃度
+- [Certum Open Source Code Signing](https://certum.store/)：约 €29/年，专供开源项目
+
+拿到证书后在 CI 里加一步 `signtool sign`，SmartScreen 提示就会消失（EV 证书即时生效，
+OV 证书仍需积累一段时间声誉）。
 
 ## 运行
 
@@ -82,7 +150,7 @@ pip install -r requirements.txt
 python zip_recover.py
 ```
 
-或直接使用 Release 页下载的 `zip-password-recovery-v1.4-win64.exe`（Windows 独立可执行文件，无需 Python）。
+或直接使用 Release 页下载的 Windows 独立版（无需 Python）。
 
 ## 使用说明
 
@@ -107,34 +175,47 @@ python zip_recover.py
 
 ## 构建 EXE
 
-Windows 上执行：
+Windows 上执行 `build_exe.bat` 会依次构建两种产物并自检。
 
-```bat
-build_exe.bat
-```
-
-或手动：
+手动构建：
 
 ```bash
 pip install -r requirements.txt
-pyinstaller --noconfirm --clean zip_recover.spec
+
+# 单文件版 → dist/onefile/zip_recover.exe
+pyinstaller --noconfirm --clean --distpath dist/onefile --workpath build/onefile zip_recover.spec
+
+# 免安装文件夹版 → dist/onedir/zip_recover/（Windows 用 set ZR_ONEDIR=1）
+ZR_ONEDIR=1 pyinstaller --noconfirm --clean --distpath dist/onedir --workpath build/onedir zip_recover.spec
 ```
 
-输出位于 `dist/zip_recover.exe`。
+构建后建议跑一遍产物自检，它会把「图标没了 / 版本资源没写进去 / 又悄悄启用了 UPX /
+tkdnd 漏打包」这类不会报错但会坑人的问题直接点出来：
 
-推送 `v*` 标签时，GitHub Actions 会自动在 Windows 环境构建 exe 并创建 Release，见 `.github/workflows/release.yml`。
+```bash
+python tools/verify_exe.py dist/onefile/zip_recover.exe --mode onefile
+python tools/verify_exe.py dist/onedir/zip_recover/zip_recover.exe --mode onedir
+```
+
+推送 `v*` 标签时，GitHub Actions 会自动在 Windows 环境构建两种产物、自检、打包并创建 Release，
+见 `.github/workflows/release.yml`。
 
 ## 文件说明
 
 | 文件 | 说明 |
 |------|------|
-| `zip_recover.py` | 程序主源码（v1.4） |
+| `zip_recover.py` | 程序主源码（v1.5） |
 | `make_samples.py` | 生成测试用 AES 加密样本 |
 | `test_core.py` | 核心逻辑回归测试 |
 | `tools/gui_smoke.py` | 界面冒烟测试（验证拖拽链路，开发用） |
+| `tools/verify_exe.py` | 构建产物自检（版本资源 / 清单 / UPX / tkdnd） |
 | `samples/` | 已知密码的测试样本与字典 |
 | `wordlists/builtin_common.txt` | 内置离线常用密码字典 |
-| `build_exe.bat` / `zip_recover.spec` | PyInstaller 打包配置 |
+| `zip_recover.spec` | PyInstaller 打包配置（支持单文件 / 文件夹两种模式） |
+| `app.manifest` | 应用清单，声明 asInvoker 与 DPI 感知 |
+| `version_info.txt` | Windows 版本资源（产品名、版本、版权） |
+| `assets/app.ico` | 程序与窗口图标 |
+| `README-FIRST.txt` | 随发布包分发，说明被拦截时如何放行 |
 
 ## 测试
 
@@ -170,8 +251,14 @@ A：先确认拖的是 `.zip` 文件本身（不是快捷方式）。若仍无�
 **Q：拖入多个文件会怎样？**
 A：优先取其中第一个 `.zip` 作为目标包；如果拖入的是 `.txt`，会当作密码字典载入并自动切到「字典攻击」页。
 
-**Q：杀毒软件报毒？**
-A：PyInstaller 打包的单文件 exe 常被误报。可改用源码运行方式，或在杀软中添加信任。
+**Q：Edge 下载提示风险、运行时提示「Windows 已保护你的电脑」？**
+A：这是 SmartScreen 对**未签名可执行文件**的固定提示，与文件是否有害无关，所有个人开发的小工具都会遇到。
+具体放行步骤见 [Windows 安全提示](#windows-安全提示)。想一次性避免，下载 zip 后先右键 → 属性 → 勾选「解除锁定」再解压。
+
+**Q：杀毒软件真的报毒了？**
+A：v1.5 起已关闭 UPX 压缩、补齐版本资源与清单，误报率比之前低很多。若仍被拦，请把文件提交到
+[微软误报分析](https://www.microsoft.com/en-us/wdsi/filesubmission)（选「软件开发者」→ 说明这是开源工具），
+一般 1–3 个工作日会解除误判。也可以直接用源码运行，完全绕过打包产物。
 
 ## 相关项目
 

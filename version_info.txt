@@ -1,0 +1,43 @@
+# UTF-8
+#
+# Windows 可执行文件版本资源。
+# PyInstaller 生成 exe 时会把这里的内容写进 VS_VERSION_INFO；
+# 缺少这些元数据的 exe 在 SmartScreen / Defender 看来「来路不明」，
+# 是触发「未知发布者」提示的次要因素之一（主因是没有代码签名）。
+VSVersionInfo(
+    ffi=FixedFileInfo(
+        filevers=(1, 5, 0, 0),
+        prodvers=(1, 5, 0, 0),
+        mask=0x3F,
+        flags=0x0,
+        OS=0x40004,          # VOS_NT_WINDOWS32
+        fileType=0x1,        # VFT_APP
+        subtype=0x0,
+        date=(0, 0),
+    ),
+    kids=[
+        StringFileInfo(
+            [
+                StringTable(
+                    "080404b0",  # 简体中文 + Unicode
+                    [
+                        StringStruct("CompanyName", "ChenjunMC"),
+                        StringStruct("FileDescription", "ZIP 压缩包密码恢复工具"),
+                        StringStruct("FileVersion", "1.5.0.0"),
+                        StringStruct("InternalName", "zip_recover"),
+                        StringStruct("LegalCopyright", "Copyright (C) 2026 ChenjunMC. MIT License."),
+                        StringStruct("OriginalFilename", "zip-password-recovery.exe"),
+                        StringStruct("ProductName", "ZIP Password Recovery"),
+                        StringStruct("ProductVersion", "1.5.0.0"),
+                        StringStruct(
+                            "Comments",
+                            "仅用于恢复本人拥有或已获授权的压缩包密码。"
+                            "开源项目: https://github.com/ChenjunMC/zip-password-recovery",
+                        ),
+                    ],
+                )
+            ]
+        ),
+        VarFileInfo([VarStruct("Translation", [2052, 1200])]),
+    ],
+)
