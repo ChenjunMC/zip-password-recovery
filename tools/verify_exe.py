@@ -10,9 +10,12 @@
 """
 
 import argparse
-import glob
 import os
 import sys
+
+
+BINARY_SUFFIX = (".dll", ".so", ".dylib")
+SCRIPT_SUFFIX = (".tcl", ".tk")
 
 
 def fail(msg):
@@ -58,7 +61,9 @@ def check_onefile(exe):
     toc = archive.toc
     names = list(toc.keys()) if hasattr(toc, "keys") else [t[0] for t in toc]
     hits = [n for n in names if "tkdnd" in n.lower()]
-    dlls = [n for n in hits if n.lower().endswith(".dll")]
+    # tkdnd 的二进制在各平台命名不同（win 上常带 lib 前缀），
+    # 只按 "tkdnd*.dll" 匹配会漏，这里统一按「路径含 tkdnd + 二进制后缀」判断
+    dlls = [n for n in hits if n.lower().endswith(BINARY_SUFFIX)]
     print("归档条目: %d，tkdnd 相关: %d（dll %d）" % (len(names), len(hits), len(dlls)))
     for n in hits[:5]:
         print("   ", n)
@@ -74,9 +79,17 @@ def check_onedir(exe, version):
     if not os.path.isdir(internal):
         fail("onedir 缺少 _internal 目录：%s" % root)
 
-    dlls = glob.glob(os.path.join(internal, "**", "tkdnd*.dll"), recursive=True)
-    scripts = glob.glob(os.path.join(internal, "**", "tkdnd*.tcl"), recursive=True)
-    print("onedir: tkdnd dll %d 个，tcl %d 个" % (len(dlls), len(scripts)))
+    hits = []
+    for dirpath, _dirnames, filenames in os.walk(internal):
+        for fn in filenames:
+            full = os.path.join(dirpath, fn)
+            if "tkdnd" in full.lower():
+                hits.append(full)
+    dlls = [p for p in hits if p.lower().endswith(BINARY_SUFFIX)]
+    scripts = [p for p in hits if p.lower().endswith(SCRIPT_SUFFIX)]
+    print("onedir: tkdnd 相关 %d 个，二进制 %d 个，tcl %d 个" % (len(hits), len(dlls), len(scripts)))
+    for p in dlls[:4]:
+        print("   ", os.path.relpath(p, root))
     if not dlls or not scripts:
         fail("onedir 里 tkdnd 不完整，拖拽会失效")
 
