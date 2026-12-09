@@ -27,7 +27,7 @@ by ChenjunMC and WorkBuddy
 上一个版本不少反馈是「Edge 下载要确认三次，运行还要确认三次」。那不是程序有病毒，
 是未签名的 exe 在 Windows 上的固有待遇。这一版把能免费改善的部分都做了：
 
-- **去掉 UPX 压缩**：UPX 是被杀软误报的重灾区，大量恶意样本靠它藏身。体积从约 13 MB 涨到约 20 MB，换来误报大幅减少
+- **显式关闭 UPX**：UPX 压缩特征是被杀软重点盯上的对象。CI 环境本来就没装 UPX，所以这回体积没变（13.3 MB）；但本地装了 UPX 的人构建时 PyInstaller 会自动压缩，那一版才是误报重灾区，现在配置里彻底关掉
 - **补齐版本资源**：exe 属性里终于有产品名、公司、版本、版权，不再是「一片空白」
 - **自带启动清单**：显式声明 `asInvoker`，运行时不请求管理员权限，也就不会弹 UAC（顺带避免了提权后拖拽失效）
 - **自己的图标**：不再是 PyInstaller 默认图标
@@ -89,8 +89,8 @@ by ChenjunMC and WorkBuddy
 
 | 文件 | 大小 | 说明 |
 |------|------|------|
-| `zip-password-recovery-v1.5-win64.zip` | 约 20 MB | **推荐**。免安装文件夹版，解压即用，启动快、误报少 |
-| `zip-password-recovery-v1.5-win64.exe` | 约 20 MB | 单文件版，方便携带；每次启动要解压到临时目录，慢 2–4 秒 |
+| `zip-password-recovery-v1.5-win64.zip` | 约 14 MB | **推荐**。免安装文件夹版，解压即用，启动快、误报少 |
+| `zip-password-recovery-v1.5-win64.exe` | 约 13.3 MB | 单文件版，方便携带；每次启动要解压到临时目录，慢 2–4 秒 |
 | `SHA256SUMS.txt` | 1 KB | 两个产物的 SHA-256，可校验完整性 |
 
 两者功能完全一样。文件夹版压缩包里带有 `README-FIRST.txt`，写清了被 Windows 拦下来时怎么放行。
